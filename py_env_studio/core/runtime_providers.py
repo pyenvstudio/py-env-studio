@@ -103,8 +103,16 @@ class PythonRuntime:
     architecture: str | None = None
     release_status: str | None = None
     implementation: str | None = None
+    # A provider can publish more than one build of a release (for example a
+    # free-threaded build alongside the regular CPython build).  This is not
+    # part of the version and must survive discovery and caching.
+    variant: str | None = None
     installed: bool = False
     path: str | None = None
+
+
+class RuntimeOperationUnsupportedError(RuntimeError):
+    """Raised when a provider deliberately does not implement an operation."""
 
 
 class RuntimeProvider:
@@ -122,8 +130,18 @@ class RuntimeProvider:
     def uninstall(self, version: str, log_callback: Callable[[str], None] | None = None):
         raise RuntimeError(f"The {self.NAME} provider does not support uninstall.")
 
+    def uninstall_identity(self, identity, log_callback: Callable[[str], None] | None = None):
+        """Remove an identity when supported; legacy providers remain version based."""
+        return self.uninstall(identity.version, log_callback=log_callback)
+
     def update(self, version: str, log_callback: Callable[[str], None] | None = None):
         raise RuntimeError(f"The {self.NAME} provider does not support update.")
+
+    def repair(self, version: str, log_callback: Callable[[str], None] | None = None):
+        """Optionally repair a runtime; existing providers remain compatible."""
+        raise RuntimeOperationUnsupportedError(
+            f"The {self.NAME} provider does not support repair."
+        )
 
     def is_available(self) -> bool:
         raise NotImplementedError
@@ -469,17 +487,26 @@ class PythonInstallManagerProvider(RuntimeProvider):
             if not display.lower().startswith("python"):
                 display = f"Python {display}"
 
-            architecture = self._record_text(record, "architecture", "arch", "platform")
+            # Manager versions have used both explicit fields and the tag for
+            # architecture.  Looking at the complete record also covers JSON
+            # shapes such as {"tag": "cp313-win_arm64"}.
+            record_text = " ".join(
+                str(value) for value in record.values()
+                if not isinstance(value, (dict, list))
+            )
+            architecture = self._record_text(record, "architecture", "arch", "platform", "target")
             release_status = self._record_text(record, "release_status", "status", "release")
             path = self._record_text(record, "path", "executable", "exe", "executable_path")
+            variant = self._record_variant(record, version, tag)
 
             results.append(
                 PythonRuntime(
                     version=version,
                     display=self._format_json_display(display, version, release_status),
-                    architecture=self._normalize_architecture(architecture),
+                    architecture=self._normalize_architecture(architecture or record_text),
                     release_status=self._normalize_status(release_status),
                     implementation=(implementation or "cpython").lower() if implementation else "cpython",
+                    variant=variant,
                     installed=installed,
                     path=path,
                 )
@@ -521,6 +548,21 @@ class PythonInstallManagerProvider(RuntimeProvider):
         return match.group(1).strip() if match else None
 
     @classmethod
+    def _record_variant(cls, record: dict, version: str, tag: str | None) -> str | None:
+        """Return a stable build variant without mistaking a version tag for one."""
+        value = cls._record_text(record, "variant", "flavor", "build", "build_variant")
+        if value:
+            return value.lower()
+        if not tag:
+            return None
+        # Tags often contain just ``3.13.1``; those are identifiers, not a
+        # distinct build.  Retain the descriptive remainder when present.
+        candidate = re.sub(re.escape(version), "", tag, flags=re.IGNORECASE)
+        candidate = re.sub(r"(?:^|[-_\s])(x86|x64|amd64|arm64|arm|32-bit|64-bit)(?:$|[-_\s])", "-", candidate, flags=re.IGNORECASE)
+        candidate = candidate.strip(" -_./")
+        return candidate.lower() or None
+
+    @classmethod
     def _version_key(cls, version: str) -> tuple[int, ...]:
         try:
             return tuple(int(part) for part in str(version).strip().split("."))
@@ -530,9 +572,15 @@ class PythonInstallManagerProvider(RuntimeProvider):
     @classmethod
     def _dedupe_runtimes(cls, runtimes: list[PythonRuntime]) -> list[PythonRuntime]:
         result: list[PythonRuntime] = []
-        seen: set[tuple[int, ...]] = set()
+        seen: set[tuple[object, ...]] = set()
         for runtime in sorted(runtimes, key=lambda item: cls._version_key(item.version), reverse=True):
-            key = cls._version_key(runtime.version)
+            key = (
+                cls._version_key(runtime.version),
+                (runtime.architecture or "").lower(),
+                (runtime.implementation or "").lower(),
+                (runtime.variant or "").lower(),
+                runtime.path or "",
+            )
             if key in seen:
                 continue
             seen.add(key)
@@ -645,6 +693,41 @@ class PythonInstallManagerProvider(RuntimeProvider):
         if not self._VERSION_RE.fullmatch(normalized):
             raise ValueError(f"Unsupported Python version identifier: {version!r}")
         return self.install(self._major_minor(normalized), log_callback=log_callback)
+
+    def repair(self, version: str, log_callback: Callable[[str], None] | None = None):
+        """Ask the official manager to repair an installed runtime."""
+        normalized = self.normalize_version(version)
+        if not self._VERSION_RE.fullmatch(normalized):
+            raise ValueError(f"Unsupported Python version identifier: {version!r}")
+        # ``--repair`` is intentionally passed to the manager, rather than
+        # recreating downloads or installation layouts in PES.
+        self._run(["install", normalized, "--repair"], log_callback=log_callback)
+        return normalized
+
+    def run_cancellable(self, operation: str, version: str, executor, cancel_event, log_callback=None):
+        """Run one official-manager lifecycle command through a Popen executor.
+
+        Kept separate from the established synchronous API so existing callers
+        and third-party providers retain their exact behaviour.
+        """
+        normalized = self.normalize_version(version)
+        if not self._py or not self._VERSION_RE.fullmatch(normalized):
+            raise RuntimeError("Python Install Manager is not available or received an invalid version.")
+        commands = {
+            "install": ["install", normalized],
+            "update": ["install", self._major_minor(normalized)],
+            "repair": ["install", normalized, "--repair"],
+            "uninstall": ["uninstall", normalized, "-y"],
+        }
+        if operation not in commands:
+            raise RuntimeOperationUnsupportedError(f"Unsupported lifecycle operation: {operation}")
+        completed = executor.run([self._py, *commands[operation]], cancel_event=cancel_event,
+                                 log_callback=log_callback)
+        if completed.cancelled:
+            raise RuntimeError("Runtime operation was cancelled.")
+        if completed.returncode != 0:
+            raise RuntimeError(completed.output.strip() or f"Python Install Manager exited with {completed.returncode}.")
+        return completed.output
 
     # ------------------------------------------------------------------
     # Parsing helpers

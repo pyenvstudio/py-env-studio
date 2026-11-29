@@ -9,9 +9,10 @@ CREATE TABLE IF NOT EXISTS python_runtime_metadata (
     release_status TEXT,
     architecture TEXT,
     implementation TEXT,
+    variant TEXT NOT NULL DEFAULT '',
     metadata_json TEXT NOT NULL,
     last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(provider, version)
+    UNIQUE(provider, version, architecture, implementation, variant)
 )
 
 -- name: create_python_runtime_cache_state

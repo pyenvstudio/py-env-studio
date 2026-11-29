@@ -13,8 +13,8 @@ DELETE FROM python_runtime_metadata WHERE provider=?
 
 -- name: insert_metadata_row
 INSERT OR REPLACE INTO python_runtime_metadata
-(provider, version, release_status, architecture, implementation, metadata_json, last_updated)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+(provider, version, release_status, architecture, implementation, variant, metadata_json, last_updated)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 
 -- name: upsert_cache_state
 INSERT OR REPLACE INTO python_runtime_cache_state

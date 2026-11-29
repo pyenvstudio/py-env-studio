@@ -7,9 +7,9 @@
 > Py Env Studio provides a desktop GUI and command-line interface for managing
 > Python environments, packages, projects, and related developer workflows.
 >
-> **Current implementation version: v2.1.6.** This version adds package-level
-> vulnerability intelligence history to the explicit scan workflow. See the
-> [v2.1.6 release notes](../releases/v2.1.6.md). For UI synchronization in the
+> **Current implementation version: v2.1.7.** This version adds verified
+> Python runtime lifecycle orchestration. See the
+> [v2.1.7 release notes](../releases/v2.1.7.md). For UI synchronization in the
 > PyPI 2.1.5 distribution, see [its release notes](../releases/v2.1.5.md). For the project environment
 > association and runtime mismatch guard introduced in v2.1.4, see the
 > [v2.1.4 release notes](../releases/v2.1.4.md).
@@ -813,6 +813,26 @@ with support for:
 -   Runtime selection
 -   Environment creation integration
 -   Provider abstraction
+
+### Runtime lifecycle orchestration
+
+`RuntimeLifecycleService` is the single orchestration boundary for managed
+runtime installation, update, repair, and removal. Providers remain responsible
+for official manager commands; the service coordinates canonical runtime
+identity, duplicate-operation protection, cancellation where the provider uses
+the cancellable process path, dependency checks, and post-operation discovery.
+
+`RuntimeIdentity` contains version, architecture, implementation, and build
+variant. A runtime operation succeeds only after installed-runtime discovery
+verifies the requested identity. Structured lifecycle results classify missing
+manager, offline/network, proxy, permission, cancellation, verification,
+unsupported-operation, and duplicate-operation outcomes.
+
+Online release metadata remains owned by `RuntimeCache` in SQLite. Local
+lifecycle operations do not invalidate or refresh that online catalogue; failed,
+cancelled, or unverified operations never update it. The GUI retains background
+progress reporting and explicit confirmation before removal. MCP remains
+read-only in this release.
 
 Conceptual architecture:
 

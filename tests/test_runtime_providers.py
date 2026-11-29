@@ -162,6 +162,20 @@ class TestInstalledRuntimeParsing:
 
 
 class TestAvailableRuntimeParsing:
+    def test_json_discovery_preserves_architecture_and_build_variants(self):
+        provider = _provider()
+        runtimes = provider._parse_runtime_json(
+            '''{"runtimes": [
+                {"version": "3.13.2", "architecture": "x64", "implementation": "CPython"},
+                {"tag": "3.13.2-arm64", "implementation": "CPython"},
+                {"version": "3.13.2", "architecture": "x64", "variant": "free-threaded"}
+            ]}''',
+            installed=False,
+        )
+        assert len(runtimes) == 3
+        assert {runtime.architecture for runtime in runtimes} == {"64-bit", "ARM64"}
+        assert {runtime.variant for runtime in runtimes} >= {"free-threaded"}
+
     def test_available_parse_simple(self):
         provider = _provider()
         stdout = "\n".join([

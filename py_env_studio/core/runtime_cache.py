@@ -117,6 +117,7 @@ def runtime_to_record(runtime: PythonRuntime) -> dict:
         "architecture": runtime.architecture,
         "release_status": runtime.release_status,
         "implementation": runtime.implementation,
+        "variant": runtime.variant,
         "installed": False,
         "path": None,
         "provider": _PROVIDER_DEFAULT,
@@ -134,6 +135,7 @@ def record_to_runtime(record: dict) -> PythonRuntime | None:
         architecture=record.get("architecture"),
         release_status=record.get("release_status"),
         implementation=record.get("implementation") or "cpython",
+        variant=record.get("variant") or None,
         installed=False,
         path=None,
     )
@@ -229,6 +231,7 @@ class RuntimeCache:
                         rt.release_status,
                         rt.architecture,
                         rt.implementation,
+                        rt.variant or "",
                         json.dumps(runtime_to_record(rt)),
                         stamp,
                     )
@@ -261,8 +264,33 @@ class RuntimeCache:
         cached: list[PythonRuntime], installed: list[PythonRuntime]
     ) -> list[PythonRuntime]:
         """available_to_install = cached_official_releases - installed (local only)."""
-        installed_keys = {_version_key(rt.version) for rt in installed}
-        return [rt for rt in cached if _version_key(rt.version) not in installed_keys]
+        def identity(runtime: PythonRuntime) -> tuple[tuple[int, ...], str, str, str]:
+            return (
+                _version_key(runtime.version),
+                (runtime.architecture or "").lower(),
+                # Older installed-runtime output omits the implementation;
+                # CPython remains the provider default in that case.
+                (runtime.implementation or "cpython").lower(),
+                (runtime.variant or "").lower(),
+            )
+
+        installed_identities = {identity(rt) for rt in installed}
+        result: list[PythonRuntime] = []
+        for runtime in cached:
+            same_version = [
+                item for item in installed
+                if _version_key(item.version) == _version_key(runtime.version)
+            ]
+            # Old/local discovery entries often lack build metadata.  In that
+            # case retain the established conservative version-only behavior.
+            if same_version and (
+                not (runtime.architecture or runtime.variant)
+                or any(not (item.architecture or item.variant) for item in same_version)
+            ):
+                continue
+            if identity(runtime) not in installed_identities:
+                result.append(runtime)
+        return result
 
     @staticmethod
     def find_update_candidate(

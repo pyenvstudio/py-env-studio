@@ -124,7 +124,7 @@ Notes for writing docs:
    generated notes:
 
    ```bash
-   git tag v2.1.6
-   git push origin v2.1.6
+   git tag v2.1.7
+   git push origin v2.1.7
    ```
 

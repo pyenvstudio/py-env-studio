@@ -3151,10 +3151,13 @@ class PyEnvStudio(ctk.CTk):
 
         def task():
             try:
-                result = provider.install(
-                    requested_version,
-                    log_callback=self._task_log,
+                from py_env_studio.core.runtime_lifecycle import RuntimeIdentity, RuntimeLifecycleService
+                lifecycle = RuntimeLifecycleService(provider).install(
+                    RuntimeIdentity(requested_version), log_callback=self._task_log,
                 )
+                if not lifecycle.success:
+                    raise RuntimeError(lifecycle.error.message if lifecycle.error else "installation failed")
+                result = lifecycle.runtime
             except Exception as exc:
                 logger.warning("Python %s installation failed: %s", requested_version, exc)
                 self._safe_after(0, lambda: self._on_env_runtime_install_failed(
@@ -3167,7 +3170,7 @@ class PyEnvStudio(ctk.CTk):
                 return
             # Verify off the UI thread: listing/installation may take seconds.
             try:
-                executable = provider.get_executable(requested_version)
+                executable = (result.path if result else None) or provider.get_executable(requested_version)
             except Exception as exc:
                 self._safe_after(0, lambda: self._on_env_runtime_install_failed(
                     env_name, requested_version, str(exc), package_update_check_enabled))
@@ -4114,6 +4117,8 @@ class PyEnvStudio(ctk.CTk):
                     details.append(rt.implementation.upper() if rt.implementation == "cpython" else rt.implementation)
                 if rt.architecture:
                     details.append(rt.architecture)
+                if getattr(rt, "variant", None):
+                    details.append(rt.variant)
                 suffix = f"  ({', '.join(details)})" if details else ""
                 row = ctk.CTkFrame(self.installed_runtimes_frame, fg_color="transparent")
                 row.pack(fill="x", padx=6, pady=1)
@@ -4156,6 +4161,14 @@ class PyEnvStudio(ctk.CTk):
                         )
                     )
                     upd_btn.pack(side="left", padx=(0, 6))
+                repair_btn = self.btn(btn_row, "Repair", lambda: None, width=85)
+                repair_btn.configure(
+                    command=lambda r=rt, b=repair_btn: self._update_python(
+                        r, r, default_python_var, status_label,
+                        install_button=b, operation="repair",
+                    )
+                )
+                repair_btn.pack(side="left", padx=(0, 6))
                 rm_btn = self.btn(btn_row, "Remove", lambda: None, width=85)
                 rm_btn.configure(
                     command=lambda r=rt, b=rm_btn: self._uninstall_python(
@@ -4196,6 +4209,9 @@ class PyEnvStudio(ctk.CTk):
                 row.pack(fill="x", padx=6, pady=2)
                 row.grid_columnconfigure(0, weight=1)
                 display = f"Python {rt.version}"
+                details = [item for item in (rt.architecture, getattr(rt, "variant", None)) if item]
+                if details:
+                    display += f"  ({', '.join(details)})"
                 if rt.release_status:
                     display += f"  [{rt.release_status}]"
                 self.lbl(row, display).grid(row=0, column=0, padx=(2, 8), pady=2, sticky="w")
@@ -4249,6 +4265,7 @@ class PyEnvStudio(ctk.CTk):
         default_python_var,
         status_label,
         install_button=None,
+        operation: str = "update",
     ) -> None:
         """Install a runtime asynchronously and refresh the complete runtime UI."""
         if provider is None or provider.NAME != "Python Install Manager":
@@ -4280,13 +4297,16 @@ class PyEnvStudio(ctk.CTk):
 
         def task():
             try:
-                result = provider.install(
-                    runtime.version,
-                    log_callback=self._task_log,
+                from py_env_studio.core.runtime_lifecycle import RuntimeIdentity, RuntimeLifecycleService
+                lifecycle = RuntimeLifecycleService(provider).install(
+                    RuntimeIdentity.from_runtime(runtime), log_callback=self._task_log,
                 )
+                if not lifecycle.success:
+                    raise RuntimeError(lifecycle.error.message if lifecycle.error else "installation failed")
+                result = lifecycle.runtime
                 # Verify with a local query, then recalculate the available
                 # list from the DB cache: no online request after install.
-                installed = provider.list_installed()
+                installed = lifecycle.installed
                 from py_env_studio.core.runtime_cache import RuntimeCache
                 cache = RuntimeCache()
                 cached, last_checked = cache.load_cached(provider.NAME)
@@ -4404,11 +4424,22 @@ class PyEnvStudio(ctk.CTk):
 
         def task():
             try:
-                result = provider.update(
-                    runtime.version,
-                    log_callback=self._task_log,
-                )
-                installed = provider.list_installed()
+                from py_env_studio.core.runtime_lifecycle import RuntimeIdentity, RuntimeLifecycleService
+                service = RuntimeLifecycleService(provider)
+                if operation == "repair":
+                    lifecycle = service.repair(
+                        RuntimeIdentity.from_runtime(runtime), log_callback=self._task_log,
+                    )
+                else:
+                    lifecycle = service.update(
+                        RuntimeIdentity.from_runtime(runtime),
+                        expected_identity=RuntimeIdentity.from_runtime(candidate),
+                        log_callback=self._task_log,
+                    )
+                if not lifecycle.success:
+                    raise RuntimeError(lifecycle.error.message if lifecycle.error else "update failed")
+                result = lifecycle.runtime
+                installed = lifecycle.installed
                 from py_env_studio.core.runtime_cache import RuntimeCache, map_runtime_usage
                 cache = RuntimeCache()
                 cached, last_checked = cache.load_cached(provider.NAME)
@@ -4453,7 +4484,9 @@ class PyEnvStudio(ctk.CTk):
                 if install_button is not None:
                     try:
                         if install_button.winfo_exists():
-                            install_button.configure(state="normal", text="Updated")
+                            install_button.configure(
+                                state="normal", text="Repaired" if operation == "repair" else "Updated"
+                            )
                     except Exception:
                         pass
                 self._update_runtime_ui(
@@ -4525,11 +4558,15 @@ class PyEnvStudio(ctk.CTk):
 
         def task():
             try:
-                result = provider.uninstall(
-                    runtime.version,
+                from py_env_studio.core.runtime_lifecycle import RuntimeIdentity, RuntimeLifecycleService
+                lifecycle = RuntimeLifecycleService(provider).uninstall(
+                    RuntimeIdentity.from_runtime(runtime), confirm=True,
                     log_callback=self._task_log,
                 )
-                installed = provider.list_installed()
+                if not lifecycle.success:
+                    raise RuntimeError(lifecycle.error.message if lifecycle.error else "removal failed")
+                result = lifecycle.runtime
+                installed = lifecycle.installed
                 from py_env_studio.core.runtime_cache import RuntimeCache, map_runtime_usage
                 cache = RuntimeCache()
                 cached, last_checked = cache.load_cached(provider.NAME)

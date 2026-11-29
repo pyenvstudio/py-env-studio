@@ -153,6 +153,27 @@ def test_installed_filtering_needs_no_online_request(tmp_path: Path):
     assert [r.version for r in RuntimeCache.filter_available(cached, installed)] == ["3.11.11"]
 
 
+def test_cache_preserves_same_version_build_variants(tmp_path: Path):
+    cache = _cache(tmp_path)
+    x64 = PythonRuntime(
+        version="3.13.2", display="Python 3.13.2", architecture="64-bit",
+        implementation="cpython", installed=False,
+    )
+    arm = PythonRuntime(
+        version="3.13.2", display="Python 3.13.2", architecture="ARM64",
+        implementation="cpython", variant="free-threaded", installed=False,
+    )
+    cache.save([x64, arm])
+    cached, _ = cache.load_cached()
+    assert {(item.architecture, item.variant) for item in cached} == {
+        ("64-bit", None), ("ARM64", "free-threaded")
+    }
+    # A known x64 installation does not hide the distinct ARM build.
+    assert RuntimeCache.filter_available(cached, [PythonRuntime(
+        version="3.13.2", display="Python 3.13.2", architecture="64-bit", installed=True,
+    )]) == [arm]
+
+
 def test_single_refresh_for_many_installed(tmp_path: Path):
     """One metadata refresh covers 3.14/3.13/3.12/3.11 rows (no per-row fetch)."""
     cache = _cache(tmp_path)

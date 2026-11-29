@@ -23,7 +23,11 @@ class DatabaseManager:
 
     def connect(self) -> sqlite3.Connection:
         try:
-            conn = sqlite3.connect(self.db_path)
+            # Runtime metadata is read by the UI while a refresh worker may be
+            # replacing it.  Give SQLite time to acquire its short write lock
+            # instead of failing an otherwise healthy cache lookup.
+            conn = sqlite3.connect(self.db_path, timeout=30)
+            conn.execute("PRAGMA busy_timeout = 30000")
             conn.execute(sql.get("schema_core", "enable_foreign_keys"))
             return conn
         except sqlite3.Error as exc:
@@ -42,6 +46,7 @@ class DatabaseManager:
                     cur.execute(sql.get("schema_core", name))
                 for statement in sql.statements("schema_runtime_cache"):
                     cur.execute(statement)
+                self._migrate_runtime_cache_schema(cur)
                 for name in sql.available("package_updates"):
                     if name.startswith("create_"):
                         cur.execute(sql.get("package_updates", name))
@@ -91,6 +96,33 @@ class DatabaseManager:
     #: cannot be bound parameters, so the template is formatted only with
     #: a value from this whitelist (see core/schema/migration.sql).
     _LEGACY_PAYLOAD_COLUMNS = ("vulnerabilities", "vulneribilities")
+
+    @staticmethod
+    def _migrate_runtime_cache_schema(cur: sqlite3.Cursor) -> None:
+        """Upgrade the runtime cache key so distinct builds are not discarded.
+
+        Earlier releases keyed rows by provider/version only.  Rebuild this
+        isolated cache table when necessary; its data is disposable metadata,
+        but copying it makes the upgrade offline-safe.
+        """
+        columns = {
+            row[1] for row in cur.execute("PRAGMA table_info(python_runtime_metadata)")
+        }
+        if "variant" in columns:
+            return
+        cur.execute("ALTER TABLE python_runtime_metadata RENAME TO python_runtime_metadata_legacy")
+        cur.execute("""CREATE TABLE python_runtime_metadata (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider TEXT NOT NULL, version TEXT NOT NULL,
+            release_status TEXT, architecture TEXT, implementation TEXT,
+            variant TEXT NOT NULL DEFAULT '', metadata_json TEXT NOT NULL,
+            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(provider, version, architecture, implementation, variant))""")
+        cur.execute("""INSERT INTO python_runtime_metadata
+            (provider, version, release_status, architecture, implementation, variant, metadata_json, last_updated)
+            SELECT provider, version, release_status, architecture, implementation, '', metadata_json, last_updated
+            FROM python_runtime_metadata_legacy""")
+        cur.execute("DROP TABLE python_runtime_metadata_legacy")
 
     def _migrate_legacy_schema(self, cur: sqlite3.Cursor) -> None:
         migrated = cur.execute(sql.get("migration", "select_migration_flag")).fetchone()
